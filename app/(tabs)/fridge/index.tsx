@@ -2,11 +2,12 @@ import PremiumFeatureLock from '@/components/ui/PremiumFeatureLock';
 import SubscriptionModal from '@/components/ui/SubscriptionModal';
 import { AppColors } from '@/constants/Colors';
 import { useFridgeData } from '@/hooks/useFirebaseData';
+import { notificationService } from '@/services/notificationService';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { useCallback, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, Image, Platform, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, Alert, Animated, BackHandler, Image, Platform, RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 export default function FridgeScreen() {
@@ -28,13 +29,84 @@ export default function FridgeScreen() {
       refresh();
     }, [refresh])
   );
+
+  // 通知システムの初期化（一度だけ実行）
+  useFocusEffect(
+    useCallback(() => {
+      if (!notificationsInitialized) {
+        const initializeNotifications = async () => {
+          await notificationService.initialize();
+          await notificationService.scheduleWeeklyReminder();
+          await notificationService.scheduleSeasonalSuggestions();
+          setNotificationsInitialized(true);
+        };
+        
+        initializeNotifications();
+      }
+    }, [notificationsInitialized])
+  );
+
+  // 食材データが更新された時に期限通知をスケジュール（デバウンス処理）
+  useFocusEffect(
+    useCallback(() => {
+      if (ingredients.length > 0 && notificationsInitialized) {
+        // デバウンス処理：500ms後に実行
+        const timeoutId = setTimeout(() => {
+          notificationService.scheduleExpiryNotifications(ingredients);
+        }, 500);
+
+        return () => clearTimeout(timeoutId);
+      }
+    }, [ingredients.length, notificationsInitialized])
+  );
   
   const [scaleAnim] = useState(new Animated.Value(1));
   const [showSubscriptionModal, setShowSubscriptionModal] = useState(false);
   const [showPremiumLock, setShowPremiumLock] = useState(false);
+  const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [notificationsInitialized, setNotificationsInitialized] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   // サブスクリプション状態（実際のアプリでは永続化された状態を使用）
   const isPremium = false; // デモ用：falseに設定
+
+  // プルトゥリフレッシュのハンドラー
+  const onRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await refresh();
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refresh]);
+
+  // 食材の状態を判定する関数
+  const getItemStatus = (item: typeof ingredients[0]) => {
+    if (!item.expiry) return 'normal';
+    
+    const now = new Date();
+    const expiryDate = new Date(item.expiry);
+    const daysUntilExpiry = Math.ceil((expiryDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+    
+    if (daysUntilExpiry < 0) return 'expired';
+    if (daysUntilExpiry === 0) return 'expires_today';
+    if (daysUntilExpiry <= 3) return 'expires_soon';
+    if (daysUntilExpiry <= 7) return 'expires_week';
+    return 'normal';
+  };
+
+  // 食材の鮮度を視覚的に表示する関数
+  const getFreshnessLevel = (item: typeof ingredients[0]) => {
+    const status = getItemStatus(item);
+    switch (status) {
+      case 'expired': return { level: 0, color: '#F44336', label: '期限切れ' };
+      case 'expires_today': return { level: 1, color: '#FF9800', label: '本日期限' };
+      case 'expires_soon': return { level: 2, color: '#FFC107', label: '期限近し' };
+      case 'expires_week': return { level: 3, color: '#8BC34A', label: '新鮮' };
+      default: return { level: 4, color: '#4CAF50', label: 'とても新鮮' };
+    }
+  };
 
 
 
@@ -58,10 +130,84 @@ export default function FridgeScreen() {
     }
   };
 
+  // 一括削除機能
+  const handleBulkDelete = async () => {
+    if (selectedItems.size === 0) return;
+    
+    Alert.alert(
+      '一括削除',
+      `${selectedItems.size}個の食材を削除しますか？`,
+      [
+        { text: 'キャンセル', style: 'cancel' },
+        {
+          text: '削除',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              for (const id of selectedItems) {
+                await deleteItem(id);
+              }
+              setSelectedItems(new Set());
+              setIsSelectionMode(false);
+            } catch (error) {
+              console.error('一括削除に失敗しました:', error);
+              Alert.alert('エラー', '一括削除に失敗しました');
+            }
+          }
+        }
+      ]
+    );
+  };
+
+  // アイテムの選択/選択解除
+  const toggleItemSelection = (id: string) => {
+    const newSelected = new Set(selectedItems);
+    if (newSelected.has(id)) {
+      newSelected.delete(id);
+    } else {
+      newSelected.add(id);
+    }
+    setSelectedItems(newSelected);
+  };
+
+  // すべて選択/選択解除
+  const toggleSelectAll = () => {
+    if (selectedItems.size === ingredients.length) {
+      setSelectedItems(new Set());
+    } else {
+      setSelectedItems(new Set(ingredients.map(item => item.id)));
+    }
+  };
+
+  // 選択モードの切り替え
+  const toggleSelectionMode = () => {
+    setIsSelectionMode(!isSelectionMode);
+    setSelectedItems(new Set());
+  };
+
   // サブスク関連のハンドラー
   const handleUpgrade = () => {
     setShowSubscriptionModal(true);
   };
+
+  // Androidのバックボタン処理
+  useEffect(() => {
+    const backAction = () => {
+      if (showPremiumLock) {
+        setShowPremiumLock(false);
+        return true;
+      }
+      if (showSubscriptionModal) {
+        setShowSubscriptionModal(false);
+        return true;
+      }
+      return false;
+    };
+
+    const backHandler = BackHandler.addEventListener('hardwareBackPress', backAction);
+
+    return () => backHandler.remove();
+  }, [showPremiumLock, showSubscriptionModal]);
 
   const handleSubscribe = (plan: string) => {
     Alert.alert(
@@ -94,8 +240,9 @@ export default function FridgeScreen() {
 
   const renderItem = ({ item }: { item: typeof ingredients[0] }) => {
     const categoryColor = categoryColors[item.category as keyof typeof categoryColors] || '#607D8B';
-    const isExpiringSoon = item.expiry && new Date(item.expiry) <= new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
-    const isExpired = item.expiry && new Date(item.expiry) < new Date();
+    const itemStatus = getItemStatus(item);
+    const freshness = getFreshnessLevel(item);
+    const isSelected = selectedItems.has(item.id);
     
     // 表示用テキスト生成
     let detailText = '';
@@ -117,14 +264,47 @@ export default function FridgeScreen() {
     }
 
     return (
-      <TouchableOpacity 
-        activeOpacity={0.8} 
-        onPress={() => router.push({ pathname: `/fridge/detail/${item.id}` } as any)}
-      >
-        <View style={[
-          styles.itemCard,
-          isExpired && styles.itemCardExpired
-        ]}>
+      <View style={[
+        styles.itemCard,
+        itemStatus === 'expired' && styles.itemCardExpired,
+        itemStatus === 'expires_today' && styles.itemCardExpiresToday,
+        itemStatus === 'expires_soon' && styles.itemCardExpiresSoon,
+        isSelected && styles.itemCardSelected
+      ]}>
+        {/* 選択モード時のチェックボックス */}
+        {isSelectionMode && (
+          <TouchableOpacity
+            style={styles.checkbox}
+            onPress={() => toggleItemSelection(item.id)}
+            activeOpacity={0.7}
+          >
+            <MaterialCommunityIcons
+              name={isSelected ? "checkbox-marked" : "checkbox-blank-outline"}
+              size={24}
+              color={isSelected ? AppColors.status.success : AppColors.text.secondary}
+            />
+          </TouchableOpacity>
+        )}
+
+        {/* 鮮度インジケーター */}
+        <View style={[styles.freshnessIndicator, { backgroundColor: freshness.color }]} />
+
+        <TouchableOpacity 
+          activeOpacity={0.8} 
+          onPress={() => {
+            if (isSelectionMode) {
+              toggleItemSelection(item.id);
+            } else {
+              router.push({ pathname: `/fridge/detail/${item.id}` } as any);
+            }
+          }}
+          onLongPress={() => {
+            if (!isSelectionMode) {
+              setIsSelectionMode(true);
+              toggleItemSelection(item.id);
+            }
+          }}
+        >
           <View style={styles.itemContent}>
             <View style={styles.itemLeft}>
               {item.image ? (
@@ -141,7 +321,12 @@ export default function FridgeScreen() {
               <View style={styles.itemInfo}>
                 <View style={styles.itemHeader}>
                   <View style={styles.itemNameContainer}>
-                    <Text style={styles.itemName} numberOfLines={1}>{item.name}</Text>
+                    <Text style={[
+                      styles.itemName,
+                      itemStatus === 'expired' && styles.itemNameExpired
+                    ]} numberOfLines={1}>
+                      {item.name}
+                    </Text>
                     <View style={[styles.categoryChip, { backgroundColor: categoryColor + '15' }]}>
                       <Text style={[styles.categoryText, { color: categoryColor }]}>
                         {item.category}
@@ -153,27 +338,59 @@ export default function FridgeScreen() {
                   ) : <View style={styles.itemAmountPlaceholder} />}
                 </View>
                 <View style={styles.itemMeta}>
+                  {/* 鮮度バー */}
+                  <View style={styles.freshnessBar}>
+                    <View style={[
+                      styles.freshnessBarFill,
+                      { 
+                        width: `${(freshness.level / 4) * 100}%`,
+                        backgroundColor: freshness.color 
+                      }
+                    ]} />
+                  </View>
+                  
+                  {/* 期限表示 */}
                   {item.expiry && (
-                    <Text style={[
-                      styles.expiryText, 
-                      { color: isExpired ? AppColors.status.error : isExpiringSoon ? AppColors.status.warning : textSecondaryColor }
-                    ]}> 
-                      {isExpired ? '期限切れ ' : isExpiringSoon ? '⚠️ ' : ''}{item.expiry}
-                    </Text>
+                    <View style={styles.expiryContainer}>
+                      <MaterialCommunityIcons
+                        name={itemStatus === 'expired' ? 'alert-circle' : 
+                              itemStatus === 'expires_today' ? 'clock-alert' :
+                              itemStatus === 'expires_soon' ? 'clock-outline' : 'clock'}
+                        size={14}
+                        color={freshness.color}
+                      />
+                      <Text style={[
+                        styles.expiryText, 
+                        { color: freshness.color }
+                      ]}> 
+                        {itemStatus === 'expired' ? '期限切れ' : 
+                         itemStatus === 'expires_today' ? '本日期限' :
+                         itemStatus === 'expires_soon' ? '期限近し' : item.expiry}
+                      </Text>
+                    </View>
                   )}
+                  
+                  {/* 鮮度ラベル */}
+                  <Text style={[styles.freshnessLabel, { color: freshness.color }]}>
+                    {freshness.label}
+                  </Text>
                 </View>
               </View>
             </View>
-            <TouchableOpacity
-              style={styles.deleteButton}
-              onPress={() => handleDelete(item.id)}
-              activeOpacity={0.7}
-            >
-              <MaterialCommunityIcons name="delete-outline" size={20} color={textSecondaryColor} />
-            </TouchableOpacity>
+            
+            {/* アクションボタン */}
+            {!isSelectionMode && (
+              <TouchableOpacity
+                style={styles.deleteButton}
+                onPress={() => handleDelete(item.id)}
+                activeOpacity={0.7}
+              >
+                <MaterialCommunityIcons name="delete-outline" size={20} color={textSecondaryColor} />
+              </TouchableOpacity>
+            )}
           </View>
-        </View>
-      </TouchableOpacity>
+        </TouchableOpacity>
+      </View>
     );
   };
 
@@ -206,11 +423,69 @@ export default function FridgeScreen() {
             </View>
             <Text style={styles.headerTitle}>冷蔵庫</Text>
           </View>
-          <Text style={styles.headerSubtitle}>{ingredients.length}個の食材</Text>
+          <View style={styles.headerRight}>
+            <Text style={styles.headerSubtitle}>{ingredients.length}個の食材</Text>
+            <TouchableOpacity
+              style={styles.selectionButton}
+              onPress={toggleSelectionMode}
+              activeOpacity={0.8}
+            >
+              <MaterialCommunityIcons
+                name={isSelectionMode ? "close" : "checkbox-multiple-marked"}
+                size={20}
+                color={AppColors.status.success}
+              />
+            </TouchableOpacity>
+          </View>
         </View>
       </LinearGradient>
 
-      <ScrollView style={styles.scrollView} contentContainerStyle={styles.scrollContent}>
+      {/* 選択モード時のアクションバー */}
+      {isSelectionMode && (
+        <View style={styles.actionBar}>
+          <View style={styles.actionBarLeft}>
+            <TouchableOpacity
+              style={styles.actionButton}
+              onPress={toggleSelectAll}
+              activeOpacity={0.8}
+            >
+              <MaterialCommunityIcons
+                name={selectedItems.size === ingredients.length ? "checkbox-marked" : "checkbox-blank-outline"}
+                size={20}
+                color={AppColors.status.success}
+              />
+              <Text style={styles.actionButtonText}>
+                {selectedItems.size === ingredients.length ? 'すべて解除' : 'すべて選択'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+          <View style={styles.actionBarRight}>
+            <Text style={styles.selectedCount}>{selectedItems.size}個選択中</Text>
+            {selectedItems.size > 0 && (
+              <TouchableOpacity
+                style={styles.deleteActionButton}
+                onPress={handleBulkDelete}
+                activeOpacity={0.8}
+              >
+                <MaterialCommunityIcons name="delete" size={20} color={AppColors.status.error} />
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      )}
+
+      <ScrollView 
+        style={styles.scrollView} 
+        contentContainerStyle={styles.scrollContent}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={onRefresh}
+            tintColor="#4A90E2"
+            colors={['#4A90E2']}
+          />
+        }
+      >
         <View style={styles.mainContent}>
           {/* ローディング状態 */}
           {loading && (
@@ -254,29 +529,52 @@ export default function FridgeScreen() {
             </View>
           )}
           
-          {/* デバッグ用：手動更新ボタン */}
+          {/* 新機能アクセスボタン */}
           {!loading && !error && (
             <View style={styles.section}>
-              <TouchableOpacity
-                style={styles.debugButton}
-                onPress={() => {
-                  console.log('手動更新ボタンが押されました');
-                  refresh();
-                }}
-                activeOpacity={0.8}
-              >
-                <LinearGradient
-                  colors={[AppColors.secondary, '#90CAF9']}
-                  start={{ x: 0, y: 0 }}
-                  end={{ x: 1, y: 0 }}
-                  style={styles.debugButtonGradient}
+              <View style={styles.featureButtonsRow}>
+                <TouchableOpacity 
+                  style={styles.featureButton} 
+                  onPress={() => router.push('/fridge/ai-recognition')}
                 >
-                  <MaterialCommunityIcons name="refresh" size={24} color="#fff" />
-                  <Text style={styles.debugButtonText}>データを更新</Text>
-                </LinearGradient>
-              </TouchableOpacity>
+                  <LinearGradient
+                    colors={[AppColors.status.info, '#42A5F5']}
+                    style={styles.featureButtonGradient}
+                  >
+                    <MaterialCommunityIcons name="camera-plus" size={20} color="#fff" />
+                    <Text style={styles.featureButtonText}>AI認識</Text>
+                  </LinearGradient>
+                </TouchableOpacity>
+                
+                <TouchableOpacity 
+                  style={styles.featureButton} 
+                  onPress={() => router.push('/fridge/recipe-suggestions')}
+                >
+                  <LinearGradient
+                    colors={[AppColors.status.success, '#66BB6A']}
+                    style={styles.featureButtonGradient}
+                  >
+                    <MaterialCommunityIcons name="chef-hat" size={20} color="#fff" />
+                    <Text style={styles.featureButtonText}>レシピ提案</Text>
+                  </LinearGradient>
+                </TouchableOpacity>
+                
+                <TouchableOpacity 
+                  style={styles.featureButton} 
+                  onPress={() => router.push('/fridge/analytics-dashboard')}
+                >
+                  <LinearGradient
+                    colors={[AppColors.status.warning, '#FFA726']}
+                    style={styles.featureButtonGradient}
+                  >
+                    <MaterialCommunityIcons name="chart-line" size={20} color="#fff" />
+                    <Text style={styles.featureButtonText}>分析</Text>
+                  </LinearGradient>
+                </TouchableOpacity>
+              </View>
             </View>
           )}
+
 
           {grouped.map(section => (
             <View key={section.label} style={styles.section}>
@@ -293,8 +591,26 @@ export default function FridgeScreen() {
               <View style={styles.sectionCard}>
                 {section.items.length === 0 ? (
                   <View style={styles.emptyState}>
-                    <MaterialCommunityIcons name="emoticon-sad-outline" size={32} color="#B0BEC5" />
-                    <Text style={styles.emptyText}>食材がありません</Text>
+                    <MaterialCommunityIcons 
+                      name={section.label === '冷蔵' ? 'fridge-outline' : 
+                            section.label === '冷凍' ? 'snowflake' : 'archive-outline'} 
+                      size={48} 
+                      color="#B0BEC5" 
+                    />
+                    <Text style={styles.emptyTitle}>{section.label}に食材がありません</Text>
+                    <Text style={styles.emptySubtitle}>
+                      {section.label === '冷蔵' ? '野菜や肉類、乳製品などを追加しましょう' :
+                       section.label === '冷凍' ? '冷凍食品や保存用の食材を追加しましょう' :
+                       '常温保存の食材を追加しましょう'}
+                    </Text>
+                    <TouchableOpacity
+                      style={styles.addEmptyButton}
+                      onPress={() => router.push({ pathname: '/fridge/add' })}
+                      activeOpacity={0.8}
+                    >
+                      <MaterialCommunityIcons name="plus" size={16} color="#fff" />
+                      <Text style={styles.addEmptyButtonText}>食材を追加</Text>
+                    </TouchableOpacity>
                   </View>
                 ) : (
                   section.items.map(item => (
@@ -333,6 +649,7 @@ export default function FridgeScreen() {
       {showPremiumLock && (
         <PremiumFeatureLock
           onUpgrade={handleUpgrade}
+          onClose={() => setShowPremiumLock(false)}
           title="AI自動推定機能"
           description="この機能はプレミアムプランでのみ利用できます。AIが食材を自動で認識し、賞味期限を推定します。"
           featureName="AI自動推定"
@@ -382,7 +699,16 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   headerRight: {
-    width: 32,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  selectionButton: {
+    padding: 8,
+    backgroundColor: '#ffffff',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E9ECEF',
   },
   iconContainer: {
     backgroundColor: AppColors.surface,
@@ -723,16 +1049,168 @@ const styles = StyleSheet.create({
     shadowRadius: 8,
     elevation: 6,
   },
-  debugButtonGradient: {
-    paddingVertical: 16,
+  featureButtonsRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 12,
+    marginTop: 16,
+  },
+  featureButton: {
+    flex: 1,
+    borderRadius: 12,
+    overflow: 'hidden',
+    shadowColor: AppColors.shadow.light,
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 2,
+  },
+  featureButtonGradient: {
+    paddingVertical: 12,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 6,
+  },
+  featureButtonText: {
+    color: '#fff',
+    fontSize: 12,
+    fontFamily: 'NotoSansJP-Bold',
+  },
+  // 選択モード用のスタイル
+  actionBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    backgroundColor: AppColors.surface,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E0E0E0',
+  },
+  actionBarLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  actionBarRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 16,
+  },
+  actionButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: 8,
   },
-  debugButtonText: {
-    color: '#fff',
+  actionButtonText: {
+    fontSize: 14,
+    fontFamily: 'NotoSansJP-Medium',
+    color: AppColors.text.primary,
+  },
+  selectedCount: {
+    fontSize: 14,
+    fontFamily: 'NotoSansJP-Regular',
+    color: AppColors.text.secondary,
+  },
+  deleteActionButton: {
+    padding: 8,
+    backgroundColor: '#FFEBEE',
+    borderRadius: 8,
+  },
+  // アイテム表示の改善
+  itemCardExpiresToday: {
+    backgroundColor: '#FFF3E0',
+    borderColor: '#FFB74D',
+    borderWidth: 2,
+  },
+  itemCardExpiresSoon: {
+    backgroundColor: '#FFFDE7',
+    borderColor: '#FFD54F',
+    borderWidth: 1,
+  },
+  itemCardSelected: {
+    backgroundColor: '#E8F5E8',
+    borderColor: AppColors.status.success,
+    borderWidth: 2,
+  },
+  itemNameExpired: {
+    textDecorationLine: 'line-through',
+    opacity: 0.7,
+  },
+  checkbox: {
+    position: 'absolute',
+    top: 8,
+    left: 8,
+    zIndex: 10,
+    backgroundColor: '#fff',
+    borderRadius: 20,
+    padding: 4,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 3,
+  },
+  freshnessIndicator: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: 4,
+    borderTopLeftRadius: 12,
+    borderTopRightRadius: 12,
+  },
+  freshnessBar: {
+    height: 4,
+    backgroundColor: '#E0E0E0',
+    borderRadius: 2,
+    marginBottom: 4,
+    overflow: 'hidden',
+  },
+  freshnessBarFill: {
+    height: '100%',
+    borderRadius: 2,
+  },
+  expiryContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginBottom: 2,
+  },
+  freshnessLabel: {
+    fontSize: 10,
+    fontFamily: 'NotoSansJP-Bold',
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+  },
+  // 空状態の改善
+  emptyTitle: {
     fontSize: 16,
+    fontFamily: 'NotoSansJP-Bold',
+    color: AppColors.text.primary,
+    marginTop: 12,
+    marginBottom: 4,
+  },
+  emptySubtitle: {
+    fontSize: 14,
+    fontFamily: 'NotoSansJP-Regular',
+    color: AppColors.text.secondary,
+    textAlign: 'center',
+    lineHeight: 20,
+    marginBottom: 16,
+  },
+  addEmptyButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: AppColors.status.success,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 12,
+  },
+  addEmptyButtonText: {
+    color: '#fff',
+    fontSize: 14,
     fontFamily: 'NotoSansJP-Bold',
   },
 });

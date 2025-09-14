@@ -44,13 +44,13 @@ export default function FridgeAddScreen() {
   const [showSnackbar, setShowSnackbar] = useState(false);
   const router = useRouter();
 
-  // バーコード読み取りダミー
+  // バーコード読み取り
   const handleBarcode = () => {
-    Alert.alert('バーコード読み取り', 'バーコード読み取りUI（ダミー）');
+    router.push('/buy_list/barcode-scanner');
   };
-  // 写真で読み取りダミー
+  // 写真で読み取り
   const handlePhoto = () => {
-    Alert.alert('写真で読み取り', '写真からAI推定UI（ダミー）');
+    router.push('/fridge/ai-recognition');
   };
   // カレンダーはダミー
   const handleCalendar = () => {

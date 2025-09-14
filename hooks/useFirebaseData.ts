@@ -168,6 +168,17 @@ export const useBuyListData = (userId?: string) => {
     }
   }, [userId]);
 
+  // すべてのアイテムを削除
+  const clearAllItems = useCallback(async () => {
+    try {
+      await buyListService.deleteAllItems(userId);
+      setItems([]);
+    } catch (err) {
+      Alert.alert('エラー', 'リストの全削除に失敗しました');
+      throw err;
+    }
+  }, [userId]);
+
   // 初回読み込み
   useEffect(() => {
     fetchItems();
@@ -182,6 +193,7 @@ export const useBuyListData = (userId?: string) => {
     deleteItem,
     toggleCheck,
     clearAllMemos,
+    clearAllItems,
     refresh: fetchItems,
   };
 };

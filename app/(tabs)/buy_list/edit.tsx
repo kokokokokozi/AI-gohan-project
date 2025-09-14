@@ -1,8 +1,9 @@
 import { AppColors } from '@/constants/Colors';
+import { useBuyListData } from '@/hooks/useFirebaseData';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Alert, TextInput as RNTextInput, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
@@ -22,35 +23,62 @@ const priorityOptions = [
 ];
 const categories = ['野菜', '肉類', '魚介類', '卵・乳製品', '主食', '調味料', 'その他'] as const;
 
-// 仮のダミーデータ
-const dummyItems = [
-  { id: '1', name: '牛乳', category: '卵・乳製品', amount: '2本', priority: 'high', memo: '' },
-  { id: '2', name: '卵', category: '卵・乳製品', amount: '10個', priority: 'medium', memo: '' },
-  { id: '3', name: 'にんじん', category: '野菜', amount: '3本', priority: 'low', memo: '' },
-  { id: '4', name: '豚肉', category: '肉類', amount: '200g', priority: 'high', memo: '' },
-  { id: '5', name: '米', category: '主食', amount: '5kg', priority: 'medium', memo: '' },
-];
+// 既存のカテゴリ候補
 
 export default function BuyListEditScreen() {
   const { id } = useLocalSearchParams();
+  const itemId = Array.isArray(id) ? id[0] : (typeof id === 'string' ? id : undefined);
   const router = useRouter();
-  const item = dummyItems.find((i) => i.id === id) ?? dummyItems[0];
+  const { items, addItem, updateItem } = useBuyListData();
 
-  const [category, setCategory] = useState(item.category);
-  const [name, setName] = useState(item.name);
-  const [amount, setAmount] = useState(item.amount);
-  const [priority, setPriority] = useState(item.priority);
-  const [memo, setMemo] = useState(item.memo);
+  const existingItem = useMemo(() => items.find(i => i.id === itemId), [items, itemId]);
 
-  const handleSave = () => {
+  const [category, setCategory] = useState<string>(existingItem?.category || 'その他');
+  const [name, setName] = useState<string>(existingItem?.name || '');
+  const [amount, setAmount] = useState<string>(existingItem?.amount || '');
+  const [priority, setPriority] = useState<'high' | 'medium' | 'low'>(existingItem?.priority || 'medium');
+  const [memo, setMemo] = useState<string>(existingItem?.memo || '');
+
+  // 既存アイテムが非同期に取得されたときにフォームへ反映
+  useEffect(() => {
+    if (existingItem) {
+      setCategory(existingItem.category || 'その他');
+      setName(existingItem.name || '');
+      setAmount(existingItem.amount || '');
+      setPriority(existingItem.priority || 'medium');
+      setMemo(existingItem.memo || '');
+    }
+  }, [existingItem]);
+
+  const handleSave = async () => {
     if (!name.trim()) {
       Alert.alert('エラー', '食材名は必須です');
       return;
     }
-    Alert.alert('保存', '（ダミー）保存しました！');
-    setTimeout(() => {
+
+    try {
+      if (existingItem) {
+        await updateItem(existingItem.id, {
+          name: name.trim(),
+          category,
+          amount,
+          priority,
+          memo,
+        });
+      } else {
+        await addItem({
+          name: name.trim(),
+          checked: false,
+          category,
+          priority,
+          amount,
+          memo,
+        });
+      }
       router.back();
-    }, 800);
+    } catch (e) {
+      Alert.alert('エラー', '保存に失敗しました');
+    }
   };
 
   return (

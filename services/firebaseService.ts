@@ -217,6 +217,18 @@ export class BuyListService {
       throw error;
     }
   }
+
+  // すべてのアイテムを削除
+  async deleteAllItems(userId?: string): Promise<void> {
+    try {
+      const items = await this.getAllItems(userId);
+      const deletePromises = items.map(item => this.deleteItem(item.id));
+      await Promise.all(deletePromises);
+    } catch (error) {
+      console.error('すべての買い物リストアイテムの削除に失敗しました:', error);
+      throw error;
+    }
+  }
 }
 
 // インスタンスをエクスポート
